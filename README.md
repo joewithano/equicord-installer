@@ -8,6 +8,8 @@ An unofficial Windows app that installs and updates [Equicord for Discord Phoeni
 
 Get `Equicord-Installer.zip` from the [Releases](../../releases) page, extract it, and run `Equicord-Installer.exe`. Windows may show "Windows protected your PC" because the app isn't signed: click **More info → Run anyway**. It's a single standalone `.exe` for Windows 10 and 11.
 
+**VirusTotal:** the v2.1.0 download was scanned by 66 security vendors and none flagged it ([0/66 report](https://www.virustotal.com/gui/file/7497c240e2a3b0f2039f613fdfdf306c9f7bbfd62ddc6418f7049ecf8347959e)).
+
 ## What it does
 
 - **Install**: downloads Equicord's ready-made [devbuild](https://github.com/Equicord/Equicord-2/releases/tag/devbuild) for Discord Phoenix (about 33 MB), checks it against the SHA-256 checksum GitHub publishes, closes Discord Phoenix if it's open, and installs Equicord into it. It takes seconds, and no build tools are needed.
