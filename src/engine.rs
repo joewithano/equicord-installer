@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const OWNER: &str = "Equicord";
 pub const REPO: &str = "Equicord-2";
-pub const BRANCH: &str = "dev";
+/// Equicord publishes its automatic "devbuild" release from this branch.
+pub const BRANCH: &str = "main";
+pub const DEVBUILD_TAG: &str = "devbuild";
 pub const REPO_URL: &str = "https://github.com/Equicord/Equicord-2";
 pub const WEBSITE: &str = "https://equicord.org";
 pub const SUPPORT_URL: &str = "https://equicord.org/discord";
@@ -53,23 +55,24 @@ fn dirs_home() -> PathBuf {
 pub fn data_dir() -> PathBuf {
     local_app_data().join("EquicordManager")
 }
-pub fn repo_dir() -> PathBuf {
-    data_dir().join("Equicord-2")
+/// Where the downloaded devbuild and the injector live.
+pub fn devbuild_dir() -> PathBuf {
+    data_dir().join("devbuild")
 }
 fn settings_path() -> PathBuf {
     data_dir().join("settings.ini")
 }
 pub fn injector_exe() -> PathBuf {
-    repo_dir().join("target").join("release").join("equicord-inject.exe")
+    devbuild_dir().join("equicord-inject.exe")
 }
 pub fn loader_dll() -> PathBuf {
-    repo_dir().join("target").join("release").join("equicord.dll")
+    devbuild_dir().join("equicord.dll")
 }
 
 // ---------------- settings ----------------
 
 pub mod keys {
-    pub const BUILT_COMMIT: &str = "BuiltCommit";
+    pub const DOWNLOADED_COMMIT: &str = "DownloadedCommit";
     pub const INSTALLED_COMMIT: &str = "InstalledCommit";
     pub const WANT_INJECTED: &str = "WantInjected";
     pub const AUTO_CHECK: &str = "AutoCheck";
@@ -392,153 +395,89 @@ fn expand_env(s: &str) -> String {
     out
 }
 
-// ---------------- build tools ----------------
+// ---------------- devbuild download + install ----------------
 
-pub struct Prereq {
-    pub name: &'static str,
-    pub winget_id: &'static str,
-    pub winget_extra: &'static str,
-    pub why: &'static str,
-    pub check: fn() -> bool,
-}
+/// equicord-inject.exe, built from Equicord-2's source (GPL-3.0) and shipped inside this app.
+/// It installs the equicord.dll that sits next to it.
+static INJECTOR: &[u8] = include_bytes!(env!("EQI_INJECTOR"));
 
-fn has(cmd: &str) -> bool {
-    query(cmd, None).is_some()
-}
-
-fn node_ok() -> bool {
-    let Some(v) = query("node --version", None) else { return false };
-    let v = v.trim_start_matches('v');
-    let mut it = v.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
-    let (major, minor) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
-    major > 22 || (major == 22 && minor >= 18)
-}
-
-fn msvc_ok() -> bool {
-    let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
-    let vswhere = format!(r"{pf86}\Microsoft Visual Studio\Installer\vswhere.exe");
-    if !Path::new(&vswhere).exists() {
-        return false;
+fn ensure_injector() -> OpResult<()> {
+    let path = injector_exe();
+    if fs::read(&path).is_ok_and(|b| b == INJECTOR) {
+        return Ok(());
     }
-    query(&format!("\"{vswhere}\" -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath"), None)
-        .is_some_and(|s| !s.is_empty())
+    fs::create_dir_all(devbuild_dir()).map_err(|e| OpError::new(format!("Couldn't create {}: {e}", devbuild_dir().display())))?;
+    let tmp = path.with_extension("exe.new");
+    fs::write(&tmp, INJECTOR)
+        .and_then(|_| fs::rename(&tmp, &path))
+        .map_err(|e| OpError::new(format!("Couldn't write the injector: {e}")))
 }
 
-pub static PREREQS: &[Prereq] = &[
-    Prereq { name: "Git", winget_id: "Git.Git", winget_extra: "", why: "downloads the Equicord source", check: || has("git --version") },
-    Prereq {
-        name: "Visual Studio C++ Build Tools",
-        winget_id: "Microsoft.VisualStudio.2022.BuildTools",
-        winget_extra: " --override \"--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended\"",
-        why: "C compiler for the plugin engine (large download, ~3 GB)",
-        check: msvc_ok,
-    },
-    Prereq { name: "Rust", winget_id: "Rustlang.Rustup", winget_extra: "", why: "compiles Equicord", check: || has("cargo --version") },
-    Prereq { name: "just", winget_id: "Casey.Just", winget_extra: "", why: "runs the build recipes", check: || has("just --version") },
-    Prereq { name: "Node.js 22.18+", winget_id: "OpenJS.NodeJS.LTS", winget_extra: "", why: "bundles the plugins", check: node_ok },
-    Prereq { name: "pnpm", winget_id: "pnpm.pnpm", winget_extra: "", why: "installs plugin dependencies", check: || has("pnpm --version") },
-];
-
-pub fn missing_prereqs() -> Vec<&'static Prereq> {
-    refresh_path();
-    PREREQS.iter().filter(|p| !(p.check)()).collect()
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub fn install_prereq(p: &Prereq) -> OpResult<()> {
-    if !has("winget --version") {
-        return Err(OpError::with_detail(
-            "winget isn't available, so the build tools can't be installed automatically.",
-            format!("Install \"App Installer\" from the Microsoft Store, or install {} yourself, then try again.", p.name),
-        ));
-    }
-    // winget asks for admin permission (UAC) itself when a package needs it.
-    run(
-        &format!(
-            "winget install --id {} -e --source winget --accept-source-agreements --accept-package-agreements --disable-interactivity{}",
-            p.winget_id, p.winget_extra
-        ),
-        None,
+/// Downloads the devbuild's equicord.dll (about 33 MB) and checks it before using it.
+pub fn download_devbuild(release: &DevBuild) -> OpResult<()> {
+    let dir = devbuild_dir();
+    fs::create_dir_all(&dir).map_err(|e| OpError::new(format!("Couldn't create {}: {e}", dir.display())))?;
+    let part = dir.join("equicord.dll.part");
+    let _ = fs::remove_file(&part);
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    run_or_fail(
+        &format!("{curl} -fL --retry 3 --connect-timeout 20 -sS -o \"{}\" \"{}\"", part.display(), release.download_url),
+        "Downloading Equicord",
+        Some(&dir),
         None,
         &[],
-    );
-    refresh_path();
-    if p.winget_id == "Rustlang.Rustup" && !has("cargo --version") && has("rustup --version") {
-        run("rustup default stable", None, None, &[]);
-        refresh_path();
+    )?;
+    let bytes = fs::read(&part).map_err(|e| OpError::new(format!("Couldn't read the download: {e}")))?;
+    if bytes.len() < 1_000_000 || !bytes.starts_with(b"MZ") {
+        let _ = fs::remove_file(&part);
+        return Err(OpError::new("The download isn't a valid equicord.dll. Try again in a few minutes."));
     }
-    Ok(())
-}
-
-// ---------------- repo + build ----------------
-
-pub fn repo_exists() -> bool {
-    repo_dir().join(".git").is_dir()
-}
-
-pub fn local_head() -> Option<String> {
-    if repo_exists() { query("git rev-parse HEAD", Some(&repo_dir())) } else { None }
-}
-
-pub fn sync_repo() -> OpResult<()> {
-    let _ = fs::create_dir_all(data_dir());
-    let dir = repo_dir();
-    if !repo_exists() {
-        if dir.exists() {
-            let _ = fs::remove_dir_all(&dir);
+    if let Some(expected) = &release.sha256 {
+        let got = sha256_hex(&bytes);
+        if !got.eq_ignore_ascii_case(expected) {
+            let _ = fs::remove_file(&part);
+            return Err(OpError::with_detail(
+                "The downloaded equicord.dll didn't match GitHub's checksum, so it wasn't used.",
+                format!("Expected SHA-256 {expected}\nGot {got}"),
+            ));
         }
-        return run_or_fail(
-            &format!("git clone --branch {BRANCH} {REPO_URL}.git \"{}\"", dir.display()),
-            "Downloading Equicord",
-            None,
-            None,
-            &[],
-        );
+        log(LogKind::Info, format!("Checksum OK (SHA-256 {}…).", &got[..16]));
     }
-    run_or_fail(&format!("git fetch origin {BRANCH}"), "Fetching the latest Equicord", Some(&dir), None, &[])?;
-    // A managed copy of the repo, so force it to match GitHub's dev branch exactly.
-    run_or_fail(&format!("git checkout -f -B {BRANCH} origin/{BRANCH}"), "Updating the source", Some(&dir), None, &[])
+    fs::rename(&part, loader_dll()).map_err(|e| OpError::new(format!("Couldn't save equicord.dll: {e}")))?;
+    set(keys::DOWNLOADED_COMMIT, &release.sha);
+    Ok(())
 }
 
-pub fn build() -> OpResult<()> {
-    let dir = repo_dir();
-    // Equicord tracks the newest stable Rust, but rustup keeps whatever stable it installed back
-    // then. Update it so new language features compile.
-    if has("rustup --version") {
-        run_or_fail("rustup update stable --no-self-update", "Updating Rust (rustup update stable)", Some(&dir), None, &[])?;
-    }
-    run_or_fail("just setup", "Installing plugin dependencies (just setup)", Some(&dir), None, &[])?;
-    run_or_fail("just build", "Building Equicord (just build)", Some(&dir), None, &[])?;
-    if !injector_exe().exists() || !loader_dll().exists() {
-        return Err(OpError::new("The build finished but equicord-inject.exe or equicord.dll is missing."));
-    }
-    Ok(())
+pub fn have_download(sha: &str) -> bool {
+    loader_dll().exists() && get(keys::DOWNLOADED_COMMIT) == sha
 }
 
 pub fn inject(brand: bool) -> OpResult<()> {
-    if !injector_exe().exists() {
-        return Err(OpError::new("Equicord hasn't been built yet."));
+    if !loader_dll().exists() {
+        return Err(OpError::new("Equicord hasn't been downloaded yet."));
     }
+    ensure_injector()?;
     // The injector asks "apply Equicord branding? [Y/n]" on stdin.
     run_or_fail(
         &format!("\"{}\" --install", injector_exe().display()),
         "Installing Equicord into Discord Phoenix",
-        Some(&repo_dir()),
+        Some(&devbuild_dir()),
         Some(if brand { "y\n" } else { "n\n" }),
         &injector_env(),
     )
 }
 
 pub fn uninject() -> OpResult<()> {
-    if !injector_exe().exists() {
-        return Err(OpError::with_detail(
-            "equicord-inject.exe is missing, so Equicord can't be removed from here.",
-            "Use Reinstall / Repair first to rebuild it, then Uninstall.",
-        ));
-    }
+    ensure_injector()?;
     run_or_fail(
         &format!("\"{}\" --uninstall", injector_exe().display()),
         "Removing Equicord from Discord Phoenix",
-        Some(&repo_dir()),
+        Some(&devbuild_dir()),
         None,
         &injector_env(),
     )
@@ -754,7 +693,11 @@ pub struct UpdateInfo {
 
 /// Fetches JSON from GitHub's API with Windows' built-in curl.exe (no TLS library needed).
 fn github_json(path: &str) -> OpResult<serde_json::Value> {
-    let url = format!("https://api.github.com/repos/{OWNER}/{REPO}/{path}");
+    github_url_json(&format!("https://api.github.com/repos/{OWNER}/{REPO}/{path}"))
+}
+
+/// Fetches JSON with Windows' built-in curl.exe (no TLS library needed).
+fn github_url_json(url: &str) -> OpResult<serde_json::Value> {
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
     let out = query(
         &format!("{curl} -sSfL --max-time 20 -H \"Accept: application/vnd.github+json\" -H \"User-Agent: EquicordInstaller/{VERSION}\" \"{url}\""),
@@ -771,22 +714,43 @@ fn parse_commit(v: &serde_json::Value) -> CommitInfo {
     }
 }
 
-pub fn latest_commit() -> OpResult<CommitInfo> {
-    match github_json(&format!("commits/{BRANCH}")) {
-        Ok(v) if v["sha"].is_string() => Ok(parse_commit(&v)),
-        other => {
-            // Rate-limited or the API is down: fall back to git itself.
-            if let Some(r) = query(&format!("git ls-remote {REPO_URL}.git refs/heads/{BRANCH}"), None) {
-                if let Some(sha) = r.split_whitespace().next() {
-                    return Ok(CommitInfo { sha: sha.to_string(), title: String::new() });
-                }
-            }
-            match other {
-                Err(e) => Err(e),
-                Ok(_) => Err(OpError::new("GitHub didn't return the latest commit.")),
+/// The newest published devbuild: which commit it was built from and where to get it.
+#[derive(Clone, Debug, Default)]
+pub struct DevBuild {
+    pub sha: String,
+    pub download_url: String,
+    pub sha256: Option<String>,
+}
+
+pub fn latest_devbuild() -> OpResult<DevBuild> {
+    let url = format!("https://github.com/{OWNER}/{REPO}/releases/download/{DEVBUILD_TAG}/equicord.dll");
+    let api = format!("https://api.github.com/repos/{OWNER}/{REPO}/releases/tags/{DEVBUILD_TAG}");
+    if let Ok(v) = github_url_json(&api) {
+        // The release notes say "Built from <sha>"; the asset carries a sha256 digest.
+        let sha = v["body"].as_str().unwrap_or_default().split_whitespace().last().unwrap_or_default().to_string();
+        let asset = v["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"] == "equicord.dll"));
+        if sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            if let Some(asset) = asset {
+                return Ok(DevBuild {
+                    sha,
+                    download_url: asset["browser_download_url"].as_str().unwrap_or(&url).to_string(),
+                    sha256: asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_string),
+                });
             }
         }
     }
+    // Rate-limited or the API is down: the devbuild tag points at the commit it was built from.
+    if let Some(r) = query(&format!("git ls-remote {REPO_URL}.git refs/tags/{DEVBUILD_TAG}"), None) {
+        if let Some(sha) = r.split_whitespace().next() {
+            return Ok(DevBuild { sha: sha.to_string(), download_url: url, sha256: None });
+        }
+    }
+    Err(OpError::new("Couldn't reach GitHub to find the latest Equicord devbuild."))
+}
+
+pub fn latest_commit() -> OpResult<CommitInfo> {
+    let b = latest_devbuild()?;
+    Ok(CommitInfo { sha: b.sha, title: String::new() })
 }
 
 pub fn check_for_update(installed: &str) -> OpResult<UpdateInfo> {
@@ -823,4 +787,37 @@ pub fn set_start_with_windows(on: bool) {
     }
     #[cfg(not(windows))]
     let _ = on;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_ansi_codes() {
+        assert_eq!(strip_ansi("\u{1b}[31mred\u{1b}[0m done\r"), "red done");
+    }
+
+    #[test]
+    fn expands_env_vars() {
+        // SAFETY: single-threaded test setting a private variable.
+        unsafe { std::env::set_var("EQI_TEST_VAR", "x") };
+        assert_eq!(expand_env("a%EQI_TEST_VAR%b%MISSING_VAR_EQI%"), "axb%MISSING_VAR_EQI%");
+    }
+
+    #[test]
+    fn sha256_matches_known_value() {
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    /// Talks to GitHub: `cargo test -- --ignored` to run.
+    #[test]
+    #[ignore]
+    fn downloads_latest_devbuild() {
+        let release = latest_devbuild().expect("find devbuild");
+        assert!(release.sha.len() >= 7);
+        download_devbuild(&release).expect("download");
+        assert!(have_download(&release.sha));
+        assert!(fs::read(loader_dll()).unwrap().starts_with(b"MZ"));
+    }
 }

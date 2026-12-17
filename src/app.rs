@@ -463,7 +463,7 @@ impl App {
                                     self.popups.push_back(Popup::new(
                                         PopupKind::Info,
                                         "Equicord isn't installed yet",
-                                        format!("Press Install to download, build and install the latest Equicord ({}).", info.latest.short()),
+                                        format!("Press Install to download and install the latest Equicord ({}).", info.latest.short()),
                                         &["Ok"],
                                     ));
                                 }
@@ -475,7 +475,7 @@ impl App {
                                 self.popups.push_back(Popup::new(
                                     PopupKind::Info,
                                     "You're up to date!",
-                                    format!("Equicord {} is the newest build on the dev branch.", info.latest.short()),
+                                    format!("Equicord {} is the newest devbuild.", info.latest.short()),
                                     &["Ok"],
                                 ));
                             }
@@ -499,7 +499,7 @@ impl App {
             self.popups.push_back(Popup::new(
                 PopupKind::ExitConfirm,
                 "A task is still running",
-                "Stop it and exit? The next Install will pick up where it left off.",
+                "Stop it and exit? You can run Install again any time.",
                 &["Stop and Exit", "Cancel"],
             ));
             return;
@@ -745,7 +745,7 @@ impl App {
         divider(ui, &mut x);
         let installed = self.installed_commit();
         if self.checking && self.latest.is_none() {
-            label(ui, &mut x, "Checking latest Equicord build...", GREY1, f.clone());
+            label(ui, &mut x, "Checking latest Equicord devbuild...", GREY1, f.clone());
             divider(ui, &mut x);
         } else if self.fetch_error.is_some() && self.latest.is_none() {
             label(ui, &mut x, "Offline / GitHub fetch failed", RED, fs.clone());
@@ -776,8 +776,8 @@ impl App {
         let title = painter.layout(" Unofficial Installer".trim().to_string(), semi(20.0), YELLOW, wrap);
         let body = painter.layout(
             "This app isn't made, endorsed or supported by the Equicord developers, and I don't work with them. \
-             Equicord for Discord Phoenix has no releases yet, so this app builds it from the dev branch on GitHub, \
-             and a Discord update can break a feature until it's fixed. For Equicord's official installer, use Equilotl."
+             It installs Equicord's automatic devbuild for Discord Phoenix, which is a pre-release, \
+             so a Discord update can break a feature until it's fixed. For Equicord's official installer, use Equilotl."
                 .to_string(),
             regular(20.0),
             GREY2,
@@ -872,12 +872,12 @@ impl App {
         let w = (rect.width() - gap * 3.0) / 4.0;
         let has_discord = self.app_dir.is_some();
         let cell = |i: usize| Rect::from_min_size(Pos2::new(rect.left() + i as f32 * (w + gap), rect.top()), Vec2::new(w, rect.height()));
-        let install_tip = if has_discord { "Build the latest Equicord and install it into Discord Phoenix" } else { "Install Discord Phoenix first" };
+        let install_tip = if has_discord { "Download the latest Equicord devbuild and install it into Discord Phoenix" } else { "Install Discord Phoenix first" };
         if button(ui, cell(0), "install", "Install", Some(FG1), !self.busy && has_discord, semi(20.0), BG1).on_hover_text(install_tip).clicked() {
             self.start_op(ctx, "Installing", |w| install_flow(w, false));
         }
         if button(ui, cell(1), "repair", "Reinstall / Repair", None, !self.busy && has_discord, semi(20.0), BG1)
-            .on_hover_text("Fetch the latest source, rebuild everything and reinstall")
+            .on_hover_text("Download Equicord again and reinstall it")
             .clicked()
         {
             self.start_op(ctx, "Repairing", |w| install_flow(w, true));
@@ -890,7 +890,7 @@ impl App {
             self.start_op(ctx, "Uninstalling", uninstall_flow);
         }
         if button(ui, cell(3), "check", "Check for Updates", None, !self.busy && !self.checking, semi(20.0), BG1)
-            .on_hover_text("Ask GitHub whether a newer Equicord build exists")
+            .on_hover_text("Ask GitHub whether a newer Equicord devbuild exists")
             .clicked()
         {
             self.check_for_updates(ctx, true, false);
@@ -1165,54 +1165,21 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 
 // ---------------- the install / uninstall flows (background thread) ----------------
 
-fn install_flow(w: &Worker, force_rebuild: bool) -> Result<(), Flow> {
+fn install_flow(w: &Worker, force_download: bool) -> Result<(), Flow> {
     let Some(dir) = engine::phoenix_app_dir() else {
         return Err(OpError::with_detail("Discord Phoenix wasn't found.", "Install Discord Phoenix first, then press Refresh.").into());
     };
 
-    w.step("Checking build tools");
-    let missing = engine::missing_prereqs();
-    if !missing.is_empty() {
-        let list = missing.iter().map(|p| format!("•  {}  —  {}", p.name, p.why)).collect::<Vec<_>>().join("\n");
-        let r = w.ask(
-            Popup::new(
-                PopupKind::Worker,
-                "Build tools needed",
-                "Equicord is built from source on your PC, so these tools have to be installed first. They'll be installed with winget, and Windows may ask for permission.",
-                &["Install Them", "Cancel"],
-            )
-            .detail("Missing", list),
-        );
-        if r != 0 {
-            return Err(Flow::Cancelled);
-        }
-        for p in &missing {
-            w.step(&format!("Installing {}", p.name));
-            engine::install_prereq(p)?;
-        }
-        let still = engine::missing_prereqs();
-        if !still.is_empty() {
-            return Err(OpError::with_detail(
-                format!("Some build tools still aren't available: {}", still.iter().map(|p| p.name).collect::<Vec<_>>().join(", ")),
-                "If they were just installed, restart your PC so Windows finishes setting them up, then press Install again.",
-            )
-            .into());
-        }
-    }
-
-    w.step(if engine::repo_exists() { "Fetching the latest Equicord" } else { "Downloading Equicord" });
-    engine::sync_repo()?;
-    let head = engine::local_head().ok_or_else(|| OpError::new("Couldn't read the downloaded source."))?;
+    w.step("Checking the latest Equicord devbuild");
+    let release = engine::latest_devbuild()?;
+    let head = release.sha.clone();
     w.send(Event::LatestKnown(head.clone()));
 
-    let need_build = force_rebuild || engine::get(keys::BUILT_COMMIT) != head || !engine::injector_exe().exists() || !engine::loader_dll().exists();
-    if need_build {
-        engine::set(keys::BUILT_COMMIT, "");
-        w.step("Building Equicord (the first build can take 10+ minutes)");
-        engine::build()?;
-        engine::set(keys::BUILT_COMMIT, &head);
+    if force_download || !engine::have_download(&head) {
+        w.step("Downloading Equicord");
+        engine::download_devbuild(&release)?;
     } else {
-        engine::log(LogKind::Info, format!("Build for {} is already up to date, skipping the build.", &head[..7.min(head.len())]));
+        engine::log(LogKind::Info, format!("Devbuild {} is already downloaded.", &head[..7.min(head.len())]));
     }
 
     let was_running = ask_to_close(w, &dir, "Discord Phoenix needs to close so Equicord can be installed into it.")?;
